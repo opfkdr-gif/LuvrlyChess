@@ -8,7 +8,7 @@ const PORT = process.env.PORT || 3000;
 const RENDER_EXTERNAL_URL = process.env.RENDER_EXTERNAL_URL || `http://localhost:${PORT}`;
 
 // URL Raw của GitHub Gist chứa giao diện HTML của bạn
-const GIST_HTML_URL = 'https://gist.githubusercontent.com/opfkdr-gif/493574c699b41d7f35d5ce1da158a7db/raw/c456496e46d0c91a8c1283cbba700c9ef4fec9e1/gistfile1.txt';
+const GIST_HTML_URL = 'https://gist.githubusercontent.com/opfkdr-gif/493574c699b41d7f35d5ce1da158a7db/raw/a25ef86c444da763738a9454b27885e6ecc08df8/gistfile1.txt';
 
 const app = express();
 const server = http.createServer(app);
@@ -17,6 +17,249 @@ const io = new Server(server, {
 });
 
 app.use(express.json());
+
+// =========================================================
+// RANK / TOURNAMENT SYSTEM (đặt sau app.use(express.json()))
+// =========================================================
+const fs = require('fs');
+const path = require('path');
+
+const DATA_DIR = path.join(__dirname, 'data');
+const PLAYERS_FILE = path.join(DATA_DIR, 'players.json');
+
+if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+}
+
+// Mùa giải: bắt đầu 1796058000, mỗi mùa 2 tháng (~60 ngày)
+const SEASON_START = 1796058000;
+const SEASON_DURATION = 60 * 24 * 60 * 60;
+
+function getCurrentSeason() {
+    const now = Math.floor(Date.now() / 1000);
+    if (now < SEASON_START) return 1;
+    return Math.floor((now - SEASON_START) / SEASON_DURATION) + 1;
+}
+
+function loadPlayers() {
+    try {
+        if (fs.existsSync(PLAYERS_FILE)) {
+            return JSON.parse(fs.readFileSync(PLAYERS_FILE, 'utf8'));
+        }
+    } catch (e) {
+        console.error('[Players] Load error:', e.message);
+    }
+    return {};
+}
+
+function savePlayers() {
+    try {
+        const tmp = PLAYERS_FILE + '.tmp';
+        fs.writeFileSync(tmp, JSON.stringify(players, null, 2));
+        fs.renameSync(tmp, PLAYERS_FILE);
+    } catch (e) {
+        console.error('[Players] Save error:', e.message);
+    }
+}
+
+let players = loadPlayers(); // { email: { email, points, season, wins, losses, registeredAt } }
+let lastSeason = null;
+
+// Lấy season đã lưu (nếu có)
+try {
+    const metaPath = path.join(DATA_DIR, 'meta.json');
+    if (fs.existsSync(metaPath)) {
+        const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+        lastSeason = meta.lastSeason || null;
+    }
+} catch (e) {}
+
+function saveMeta(season) {
+    try {
+        const metaPath = path.join(DATA_DIR, 'meta.json');
+        fs.writeFileSync(metaPath, JSON.stringify({ lastSeason: season }, null, 2));
+    } catch (e) {
+        console.error('[Meta] Save error:', e.message);
+    }
+}
+
+// Reset ALL người chơi về 0 khi sang mùa mới
+function resetAllIfNewSeason() {
+    const current = getCurrentSeason();
+
+    // Lần đầu chạy server
+    if (lastSeason === null) {
+        lastSeason = current;
+        saveMeta(current);
+        // Đồng bộ season cho mọi player hiện có
+        Object.values(players).forEach((p) => {
+            p.season = current;
+        });
+        savePlayers();
+        return;
+    }
+
+    // Sang mùa mới → reset hết
+    if (current !== lastSeason) {
+        console.log(`[Season] New season ${current} (old: ${lastSeason}) → reset ALL players to 0`);
+
+        Object.values(players).forEach((p) => {
+            p.season = current;
+            p.points = 0;
+            p.wins = 0;
+            p.losses = 0;
+        });
+
+        lastSeason = current;
+        saveMeta(current);
+        savePlayers();
+
+        // Báo rank socket
+        if (typeof rankIo !== 'undefined') {
+            rankIo.emit('rank_updated', {
+                season: current,
+                players: getRankList()
+            });
+        }
+    }
+}
+
+// Gọi ngay khi server start
+resetAllIfNewSeason();
+
+// Giữ ensureSeason cho an toàn (phòng player cũ)
+function ensureSeason(player) {
+    const current = getCurrentSeason();
+    if (player.season !== current) {
+        player.season = current;
+        player.points = 0;
+        player.wins = 0;
+        player.losses = 0;
+    }
+    return player;
+}
+
+function getRankList() {
+    resetAllIfNewSeason();
+    const season = getCurrentSeason();
+    return Object.values(players)
+        .map((p) => {
+            ensureSeason(p);
+            return {
+                email: p.email,
+                points: p.points,
+                wins: p.wins || 0,
+                losses: p.losses || 0,
+                season: p.season
+            };
+        })
+        .filter((p) => p.season === season)
+        .sort((a, b) => b.points - a.points)
+        .map((p, index) => ({ rank: index + 1, ...p }));
+}
+
+// Cộng/trừ điểm (thắng +50, thua -50, không âm)
+function applyMatchResult(winnerEmail, loserEmail) {
+    resetAllIfNewSeason();
+    let changed = false;
+
+    if (winnerEmail && players[winnerEmail]) {
+        ensureSeason(players[winnerEmail]);
+        players[winnerEmail].points += 50;
+        players[winnerEmail].wins = (players[winnerEmail].wins || 0) + 1;
+        changed = true;
+    }
+
+    if (loserEmail && players[loserEmail]) {
+        ensureSeason(players[loserEmail]);
+        players[loserEmail].points = Math.max(0, players[loserEmail].points - 50);
+        players[loserEmail].losses = (players[loserEmail].losses || 0) + 1;
+        changed = true;
+    }
+
+    if (changed) {
+        savePlayers();
+        if (typeof rankIo !== 'undefined') {
+            rankIo.emit('rank_updated', {
+                season: getCurrentSeason(),
+                players: getRankList()
+            });
+        }
+    }
+}
+
+// ---------- API ----------
+app.post('/registertournament', (req, res) => {
+    const emailRaw = (req.body && req.body.email) || '';
+    const email = String(emailRaw).trim().toLowerCase();
+
+    if (!email || !email.includes('@')) {
+        return res.status(400).json({ ok: false, message: 'Email không hợp lệ' });
+    }
+
+    if (players[email]) {
+        ensureSeason(players[email]);
+        savePlayers();
+        return res.json({
+            ok: true,
+            message: 'Email đã đăng ký trước đó',
+            player: players[email]
+        });
+    }
+
+    players[email] = {
+        email,
+        points: 0,
+        season: getCurrentSeason(),
+        wins: 0,
+        losses: 0,
+        registeredAt: Date.now()
+    };
+    savePlayers();
+
+    rankIo.emit('rank_updated', {
+        season: getCurrentSeason(),
+        players: getRankList()
+    });
+
+    res.json({
+        ok: true,
+        message: 'Đăng ký thành công',
+        player: players[email]
+    });
+});
+
+app.get('/ranklist', (req, res) => {
+    resetAllIfNewSeason();
+    Object.values(players).forEach(ensureSeason);
+    savePlayers();
+    res.json({
+        season: getCurrentSeason(),
+        players: getRankList()
+    });
+});
+
+// ---------- Socket riêng cho rank (namespace /rank) ----------
+const rankIo = io.of('/rank');
+
+rankIo.on('connection', (socket) => {
+    console.log('[Rank Socket] Connected:', socket.id);
+
+    socket.on('get_ranklist', () => {
+        resetAllIfNewSeason();
+        Object.values(players).forEach(ensureSeason);
+        socket.emit('ranklist', {
+            season: getCurrentSeason(),
+            players: getRankList()
+        });
+    });
+
+    socket.on('disconnect', () => {
+        console.log('[Rank Socket] Disconnected:', socket.id);
+    });
+});
+
+console.log('[Tournament] Rank system ready. Season:', getCurrentSeason());
 
 // ==========================================
 // 0. TRANG DEFAULT: TẢI HTML TRỰC TIẾP TỪ GIST
@@ -60,7 +303,11 @@ const rooms = new Map();
 io.on('connection', (socket) => {
     console.log(`[Socket] Connected: ${socket.id}`);
 
-    socket.on('find_match', () => {
+    socket.on('find_match', (data = {}) => {
+        // Lưu email (nếu client gửi) để tính rank sau trận
+        const email = (data && data.email ? String(data.email) : '').trim().toLowerCase() || null;
+        socket.data.email = email;
+
         if (waitingPlayer && waitingPlayer.id !== socket.id) {
             const roomId = `room_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
             const player1 = waitingPlayer;
@@ -69,7 +316,17 @@ io.on('connection', (socket) => {
             waitingPlayer = null;
 
             const newGame = new Chess();
-            rooms.set(roomId, { game: newGame, players: { white: player1.id, black: player2.id } });
+            rooms.set(roomId, {
+                game: newGame,
+                players: {
+                    white: player1.id,
+                    black: player2.id
+                },
+                emails: {
+                    white: player1.data.email || null,
+                    black: player2.data.email || null
+                }
+            });
 
             player1.join(roomId);
             player2.join(roomId);
@@ -128,7 +385,6 @@ io.on('connection', (socket) => {
             return socket.emit('invalid_move', { message: 'Nước đi không hợp lệ!', currentFen: game.fen() });
         }
 
-        // Bắn thông báo nước đi thành công kèm theo FEN hiện tại để client tự chấm điểm
         io.to(roomId).emit('move_made', {
             move: moveResult,
             fen: game.fen(),
@@ -139,17 +395,65 @@ io.on('connection', (socket) => {
 
         if (game.isGameOver()) {
             let reason = "Game Over";
-            if (game.isCheckmate()) reason = "Checkmate";
-            else if (game.isDraw()) reason = "Draw";
+            let winnerColor = null;
 
-            io.to(roomId).emit('game_over', { reason, winner: currentTurnColor });
+            if (game.isCheckmate()) {
+                reason = "Checkmate";
+                // Bên vừa đi nước (currentTurnColor) là bên thắng
+                winnerColor = currentTurnColor;
+            } else if (game.isDraw()) {
+                reason = "Draw";
+            }
+
+            io.to(roomId).emit('game_over', {
+                reason,
+                winner: winnerColor
+            });
+
+            // Cộng / trừ điểm rank (chỉ khi có email đăng ký)
+            if (winnerColor && room.emails) {
+                const winnerEmail = room.emails[winnerColor] || null;
+                const loserColor = winnerColor === 'white' ? 'black' : 'white';
+                const loserEmail = room.emails[loserColor] || null;
+                applyMatchResult(winnerEmail, loserEmail);
+            }
+
             rooms.delete(roomId);
         }
     });
 
     socket.on('disconnect', () => {
+        console.log(`[Socket] Disconnected: ${socket.id}`);
+
+        // 1. Nếu người chơi đang ở hàng chờ tìm trận
         if (waitingPlayer && waitingPlayer.id === socket.id) {
             waitingPlayer = null;
+        }
+
+        // 2. Kiểm tra xem người ngắt kết nối có đang ở trong phòng chơi nào không
+        for (const [roomId, room] of rooms.entries()) {
+            const { white, black } = room.players;
+
+            if (white === socket.id || black === socket.id) {
+                const disconnectedColor = (white === socket.id) ? 'white' : 'black';
+                const winnerColor = (disconnectedColor === 'white') ? 'black' : 'white';
+
+                io.to(roomId).emit('game_over', {
+                    reason: 'opponent_disconnected',
+                    winner: winnerColor,
+                    message: 'Đối thủ đã thoát trận. Bạn đã chiến thắng!'
+                });
+
+                // Cộng điểm rank (nếu có email đăng ký)
+                if (room.emails) {
+                    const winnerEmail = room.emails[winnerColor] || null;
+                    const loserEmail = room.emails[disconnectedColor] || null;
+                    applyMatchResult(winnerEmail, loserEmail);
+                }
+
+                rooms.delete(roomId);
+                break;
+            }
         }
     });
 });
