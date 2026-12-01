@@ -42,10 +42,17 @@ async function uploadRankToFirebase() {
     const season = getCurrentSeason();
     const rankList = getRankList(); // đã có sort + rank
 
+    const firebasePlayers = {};
+    for (const [emailKey, playerData] of Object.entries(players)) {
+      const key = formatEmailForFirebaseKey(emailKey || (playerData && playerData.email));
+      if (!key) continue;
+      firebasePlayers[key] = playerData;
+    }
+
     const payload = {
       currentSeason: season,
       lastUpdated: Date.now(),
-      players: players,           // object gốc
+      players: firebasePlayers,
       rankList: rankList          // mảng đã xếp hạng
     };
 
@@ -580,6 +587,14 @@ io.on('connection', (socket) => {
         }
     });
 });
+
+function formatEmailForFirebaseKey(email) {
+    return String(email || '')
+        .trim()
+        .toLowerCase()
+        .split('@')[0]
+        .replace(/\./g, '_');
+}
 
 // Tự động upload rank lên Firebase mỗi 1 phút
 setInterval(() => {
