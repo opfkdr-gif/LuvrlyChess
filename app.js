@@ -19,6 +19,44 @@ const io = new Server(server, {
 app.use(express.json());
 
 // =========================================================
+// FIREBASE REALTIME DATABASE
+// =========================================================
+const { initializeApp } = require('firebase/app');
+const { getDatabase, ref, set } = require('firebase/database');
+
+const firebaseConfig = {
+  apiKey: "AIzaSyAmjfbfJRojRb-J_46Zejjx_b1xhGCu7Dc",
+  authDomain: "shop-306b5.firebaseapp.com",
+  databaseURL: "https://shop-306b5-default-rtdb.firebaseio.com",
+  projectId: "shop-306b5",
+  storageBucket: "shop-306b5.firebasestorage.app",
+  messagingSenderId: "746111334458",
+  appId: "1:746111334458:web:660bf049186ec8ed56dd03"
+};
+
+const firebaseApp = initializeApp(firebaseConfig);
+const db = getDatabase(firebaseApp);
+
+async function uploadRankToFirebase() {
+  try {
+    const season = getCurrentSeason();
+    const rankList = getRankList(); // đã có sort + rank
+
+    const payload = {
+      currentSeason: season,
+      lastUpdated: Date.now(),
+      players: players,           // object gốc
+      rankList: rankList          // mảng đã xếp hạng
+    };
+
+    await set(ref(db, 'chess_ranks'), payload);
+    console.log(`[Firebase] Rank uploaded successfully (season ${season}, ${rankList.length} players)`);
+  } catch (err) {
+    console.error('[Firebase] Upload error:', err.message);
+  }
+}
+
+// =========================================================
 // RANK / TOURNAMENT SYSTEM (đặt sau app.use(express.json()))
 // =========================================================
 const fs = require('fs');
@@ -100,6 +138,7 @@ function resetAllIfNewSeason() {
     }
 
     // Sang mùa mới → reset hết
+    // Sang mùa mới → reset hết
     if (current !== lastSeason) {
         console.log(`[Season] New season ${current} (old: ${lastSeason}) → reset ALL players to 0`);
 
@@ -121,6 +160,9 @@ function resetAllIfNewSeason() {
                 players: getRankList()
             });
         }
+
+        // === THÊM DÒNG NÀY ===
+        uploadRankToFirebase();
     }
 }
 
@@ -185,6 +227,8 @@ function applyMatchResult(winnerEmail, loserEmail) {
                 players: getRankList()
             });
         }
+        // === THÊM DÒNG NÀY ===
+        uploadRankToFirebase();
     }
 }
 
@@ -221,6 +265,7 @@ app.post('/registertournament', (req, res) => {
         season: getCurrentSeason(),
         players: getRankList()
     });
+    uploadRankToFirebase();
 
     res.json({
         ok: true,
@@ -457,6 +502,12 @@ io.on('connection', (socket) => {
         }
     });
 });
+
+// Tự động upload rank lên Firebase mỗi 1 phút
+setInterval(() => {
+    console.log('[Firebase] Scheduled upload...');
+    uploadRankToFirebase();
+}, 60 * 1000);
 
 server.listen(PORT, () => {
     console.log(`Server is running on port ${PORT}`);
