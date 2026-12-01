@@ -8,7 +8,7 @@ const PORT = process.env.PORT || 3000;
 const RENDER_EXTERNAL_URL = process.env.RENDER_EXTERNAL_URL || `http://localhost:${PORT}`;
 
 // URL Raw của GitHub Gist chứa giao diện HTML của bạn
-const GIST_HTML_URL = 'https://gist.githubusercontent.com/opfkdr-gif/493574c699b41d7f35d5ce1da158a7db/raw/a5a3f2b34c0ae52404295250fc4c55a21d602610/gistfile1.txt';
+const GIST_HTML_URL = 'https://gist.githubusercontent.com/opfkdr-gif/493574c699b41d7f35d5ce1da158a7db/raw/1be2f0eaa884099a429d4c85250f206e2c2c90d3/gistfile1.txt';
 
 const app = express();
 const server = http.createServer(app);
@@ -342,72 +342,150 @@ setInterval(async () => {
 // ==========================================
 // 2. MATCHMAKING & SOCKET.IO REALTIME
 // ==========================================
-let waitingPlayer = null;
+let waitingCasualPlayer = null;
+let waitingTournamentPlayer = null;
 const rooms = new Map();
+
+function resolveMatchMode(data = {}, email = null) {
+    const rawMode = String((data && data.mode) || '').trim().toLowerCase();
+    if (rawMode === 'tournament' || rawMode === 'ranked') {
+        return email ? 'tournament' : 'casual';
+    }
+    if (rawMode === 'casual' || rawMode === 'normal') {
+        return 'casual';
+    }
+    // Nếu client không gửi mode: có email đã đăng ký giải đấu thì vào giải, còn lại vào đấu thường
+    return (email && typeof players !== 'undefined' && players[email]) ? 'tournament' : 'casual';
+}
+
+function removeFromQueues(socketId) {
+    if (waitingCasualPlayer && waitingCasualPlayer.id === socketId) {
+        waitingCasualPlayer = null;
+    }
+    if (waitingTournamentPlayer && waitingTournamentPlayer.id === socketId) {
+        waitingTournamentPlayer = null;
+    }
+}
+
+function startMatchRoom(player1, player2, mode) {
+    const roomId = `${mode}_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+    const newGame = new Chess();
+
+    rooms.set(roomId, {
+        mode, // 'casual' | 'tournament'
+        game: newGame,
+        players: {
+            white: player1.id,
+            black: player2.id
+        },
+        emails: {
+            white: mode === 'tournament' ? (player1.data.email || null) : null,
+            black: mode === 'tournament' ? (player2.data.email || null) : null
+        }
+    });
+
+    player1.join(roomId);
+    player2.join(roomId);
+
+    io.to(player1.id).emit('match_found', {
+        roomId,
+        color: 'white',
+        fen: newGame.fen(),
+        mode
+    });
+    io.to(player2.id).emit('match_found', {
+        roomId,
+        color: 'black',
+        fen: newGame.fen(),
+        mode
+    });
+}
 
 io.on('connection', (socket) => {
     console.log(`[Socket] Connected: ${socket.id}`);
 
     socket.on('find_match', (data = {}) => {
-        // Lưu email (nếu client gửi) để tính rank sau trận
         const email = (data && data.email ? String(data.email) : '').trim().toLowerCase() || null;
+        const mode = resolveMatchMode(data, email);
+
         socket.data.email = email;
+        socket.data.mode = mode;
 
-        if (waitingPlayer && waitingPlayer.id !== socket.id) {
-            const roomId = `room_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
-            const player1 = waitingPlayer;
-            const player2 = socket;
+        removeFromQueues(socket.id);
 
-            waitingPlayer = null;
+        if (mode === 'tournament') {
+            if (!email || !players[email]) {
+                socket.emit('error_message', 'Vui lòng đăng ký / đăng nhập tài khoản giải đấu trước khi tìm trận giải.');
+                return;
+            }
 
-            const newGame = new Chess();
-            rooms.set(roomId, {
-                game: newGame,
-                players: {
-                    white: player1.id,
-                    black: player2.id
-                },
-                emails: {
-                    white: player1.data.email || null,
-                    black: player2.data.email || null
-                }
-            });
-
-            player1.join(roomId);
-            player2.join(roomId);
-
-            io.to(player1.id).emit('match_found', { roomId, color: 'white', fen: newGame.fen() });
-            io.to(player2.id).emit('match_found', { roomId, color: 'black', fen: newGame.fen() });
+            if (waitingTournamentPlayer && waitingTournamentPlayer.id !== socket.id) {
+                const player1 = waitingTournamentPlayer;
+                const player2 = socket;
+                waitingTournamentPlayer = null;
+                startMatchRoom(player1, player2, 'tournament');
+            } else {
+                waitingTournamentPlayer = socket;
+                socket.emit('waiting_for_match', {
+                    mode: 'tournament',
+                    message: 'Đang tìm đối thủ đấu giải...'
+                });
+            }
         } else {
-            waitingPlayer = socket;
-            socket.emit('waiting_for_match', { message: 'Đang tìm đối thủ...' });
+            if (waitingCasualPlayer && waitingCasualPlayer.id !== socket.id) {
+                const player1 = waitingCasualPlayer;
+                const player2 = socket;
+                waitingCasualPlayer = null;
+                startMatchRoom(player1, player2, 'casual');
+            } else {
+                waitingCasualPlayer = socket;
+                socket.emit('waiting_for_match', {
+                    mode: 'casual',
+                    message: 'Đang tìm đối thủ đấu thường...'
+                });
+            }
         }
     });
 
     socket.on('create_custom_room', () => {
         const roomId = `custom_${Math.floor(1000 + Math.random() * 9000)}`;
-        rooms.set(roomId, { game: new Chess(), players: { white: socket.id, black: null } });
+        rooms.set(roomId, {
+            mode: 'casual',
+            game: new Chess(),
+            players: { white: socket.id, black: null },
+            emails: { white: null, black: null }
+        });
         socket.join(roomId);
-        socket.emit('custom_room_created', { roomId, color: 'white' });
+        socket.emit('custom_room_created', { roomId, color: 'white', mode: 'casual' });
     });
 
     socket.on('join_custom_room', (data) => {
-        const { roomId } = data;
+        const { roomId } = data || {};
         const room = rooms.get(roomId);
 
         if (room && !room.players.black) {
             room.players.black = socket.id;
             socket.join(roomId);
 
-            io.to(room.players.white).emit('match_found', { roomId, color: 'white', fen: room.game.fen() });
-            io.to(socket.id).emit('match_found', { roomId, color: 'black', fen: room.game.fen() });
+            io.to(room.players.white).emit('match_found', {
+                roomId,
+                color: 'white',
+                fen: room.game.fen(),
+                mode: room.mode || 'casual'
+            });
+            io.to(socket.id).emit('match_found', {
+                roomId,
+                color: 'black',
+                fen: room.game.fen(),
+                mode: room.mode || 'casual'
+            });
         } else {
             socket.emit('error_message', 'Phòng không tồn tại hoặc đã đủ người!');
         }
     });
 
     socket.on('make_move', (data) => {
-        const { roomId, move } = data;
+        const { roomId, move } = data || {};
         const room = rooms.get(roomId);
 
         if (!room) return socket.emit('error_message', 'Phòng chơi không hợp lệ!');
@@ -435,7 +513,8 @@ io.on('connection', (socket) => {
             fen: game.fen(),
             turn: game.turn(),
             isCheck: game.inCheck(),
-            isGameOver: game.isGameOver()
+            isGameOver: game.isGameOver(),
+            mode: room.mode
         });
 
         if (game.isGameOver()) {
@@ -444,7 +523,6 @@ io.on('connection', (socket) => {
 
             if (game.isCheckmate()) {
                 reason = "Checkmate";
-                // Bên vừa đi nước (currentTurnColor) là bên thắng
                 winnerColor = currentTurnColor;
             } else if (game.isDraw()) {
                 reason = "Draw";
@@ -452,11 +530,12 @@ io.on('connection', (socket) => {
 
             io.to(roomId).emit('game_over', {
                 reason,
-                winner: winnerColor
+                winner: winnerColor,
+                mode: room.mode
             });
 
-            // Cộng / trừ điểm rank (chỉ khi có email đăng ký)
-            if (winnerColor && room.emails) {
+            // Chỉ cộng / trừ điểm rank khi là phòng đấu giải
+            if (room.mode === 'tournament' && winnerColor && room.emails) {
                 const winnerEmail = room.emails[winnerColor] || null;
                 const loserColor = winnerColor === 'white' ? 'black' : 'white';
                 const loserEmail = room.emails[loserColor] || null;
@@ -470,10 +549,8 @@ io.on('connection', (socket) => {
     socket.on('disconnect', () => {
         console.log(`[Socket] Disconnected: ${socket.id}`);
 
-        // 1. Nếu người chơi đang ở hàng chờ tìm trận
-        if (waitingPlayer && waitingPlayer.id === socket.id) {
-            waitingPlayer = null;
-        }
+        // 1. Nếu người chơi đang ở hàng chờ tìm trận (thường hoặc giải)
+        removeFromQueues(socket.id);
 
         // 2. Kiểm tra xem người ngắt kết nối có đang ở trong phòng chơi nào không
         for (const [roomId, room] of rooms.entries()) {
@@ -486,11 +563,12 @@ io.on('connection', (socket) => {
                 io.to(roomId).emit('game_over', {
                     reason: 'opponent_disconnected',
                     winner: winnerColor,
+                    mode: room.mode,
                     message: 'Đối thủ đã thoát trận. Bạn đã chiến thắng!'
                 });
 
-                // Cộng điểm rank (nếu có email đăng ký)
-                if (room.emails) {
+                // Chỉ cộng / trừ điểm rank khi là phòng đấu giải
+                if (room.mode === 'tournament' && room.emails) {
                     const winnerEmail = room.emails[winnerColor] || null;
                     const loserEmail = room.emails[disconnectedColor] || null;
                     applyMatchResult(winnerEmail, loserEmail);
