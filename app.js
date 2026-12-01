@@ -8,7 +8,7 @@ const PORT = process.env.PORT || 3000;
 const RENDER_EXTERNAL_URL = process.env.RENDER_EXTERNAL_URL || `http://localhost:${PORT}`;
 
 // URL Raw của GitHub Gist chứa giao diện HTML của bạn
-const GIST_HTML_URL = 'https://gist.githubusercontent.com/opfkdr-gif/493574c699b41d7f35d5ce1da158a7db/raw/f5b12595fadd5d10bf2bb60b0d9d96da04b5d9a9/gistfile1.txt';
+const GIST_HTML_URL = 'https://gist.githubusercontent.com/opfkdr-gif/493574c699b41d7f35d5ce1da158a7db/raw/944f0726e7c1d485ac41be8f3056d8e17a7d6692/gistfile1.txt';
 
 const app = express();
 const server = http.createServer(app);
@@ -22,7 +22,7 @@ app.use(express.json());
 // FIREBASE REALTIME DATABASE
 // =========================================================
 const { initializeApp } = require('firebase/app');
-const { getDatabase, ref, set } = require('firebase/database');
+const { getDatabase, ref, set, get } = require('firebase/database');
 
 const firebaseConfig = {
   apiKey: "AIzaSyAmjfbfJRojRb-J_46Zejjx_b1xhGCu7Dc",
@@ -173,8 +173,6 @@ function resetAllIfNewSeason() {
     }
 }
 
-// Gọi ngay khi server start
-resetAllIfNewSeason();
 
 // Giữ ensureSeason cho an toàn (phòng player cũ)
 function ensureSeason(player) {
@@ -596,12 +594,59 @@ function formatEmailForFirebaseKey(email) {
         .replace(/\./g, '_');
 }
 
+async function loadRankFromFirebase() {
+  try {
+    const snapshot = await get(ref(db, 'chess_ranks'));
+    if (!snapshot.exists()) return;
+
+    const data = snapshot.val() || {};
+    const remotePlayers = data.players && typeof data.players === 'object' ? data.players : {};
+    const restoredPlayers = {};
+
+    for (const [key, pData] of Object.entries(remotePlayers)) {
+      if (!pData || typeof pData !== 'object') continue;
+      const email = String(pData.email || key).trim().toLowerCase();
+      if (!email) continue;
+
+      restoredPlayers[email] = {
+        email,
+        points: Number(pData.points) || 0,
+        season: Number(pData.season) || Number(data.currentSeason) || getCurrentSeason(),
+        wins: Number(pData.wins) || 0,
+        losses: Number(pData.losses) || 0,
+        registeredAt: Number(pData.registeredAt) || Date.now()
+      };
+    }
+
+    if (Object.keys(restoredPlayers).length > 0) {
+      players = { ...players, ...restoredPlayers };
+      savePlayers();
+    }
+
+    if (data.currentSeason && lastSeason === null) {
+      lastSeason = Number(data.currentSeason);
+      saveMeta(lastSeason);
+    }
+
+    console.log(`[Firebase] Loaded ${Object.keys(restoredPlayers).length} players from chess_ranks`);
+  } catch (err) {
+    console.error('[Firebase] Load error:', err.message);
+  }
+}
+
 // Tự động upload rank lên Firebase mỗi 1 phút
 setInterval(() => {
     console.log('[Firebase] Scheduled upload...');
     uploadRankToFirebase();
 }, 60 * 1000);
 
-server.listen(PORT, () => {
-    console.log(`Server is running on port ${PORT}`);
-});
+async function startServer() {
+    await loadRankFromFirebase();
+    resetAllIfNewSeason();
+
+    server.listen(PORT, () => {
+        console.log(`Server is running on port ${PORT}`);
+    });
+}
+
+startServer();
