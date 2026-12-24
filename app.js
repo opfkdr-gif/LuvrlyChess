@@ -8,7 +8,7 @@ const PORT = process.env.PORT || 3000;
 const RENDER_EXTERNAL_URL = process.env.RENDER_EXTERNAL_URL || `http://localhost:${PORT}`;
 
 // URL Raw của GitHub Gist chứa giao diện HTML của bạn
-const GIST_HTML_URL = 'https://gist.githubusercontent.com/opfkdr-gif/493574c699b41d7f35d5ce1da158a7db/raw/c24bca7546e854d479bad4db90a054dc64377635/gistfile1.txt';
+const GIST_HTML_URL = 'https://gist.githubusercontent.com/opfkdr-gif/493574c699b41d7f35d5ce1da158a7db/raw/1c2227d939bce7b4a4c109a94910318995c99e29/gistfile1.txt';
 
 const app = express();
 const server = http.createServer(app);
